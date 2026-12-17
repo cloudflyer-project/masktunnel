@@ -245,14 +245,12 @@ func (s *Server) processMITMRequest(r *fasthttp.Request, sess *azuretls.Session,
 		Url:              fullURL,
 		DisableRedirects: true,
 		IgnoreBody:       true,
+		// Forward cookies only as the client sent them; see discardCookieJar.
+		NoCookie: true,
 	}
 
 	if headerCount := r.Header.Len(); headerCount > 0 {
-		azureReq.OrderedHeaders = make(azuretls.OrderedHeaders, 0, headerCount)
-		r.Header.AllInOrder()(func(key, value []byte) bool {
-			azureReq.OrderedHeaders = append(azureReq.OrderedHeaders, []string{string(key), string(value)})
-			return true
-		})
+		azureReq.OrderedHeaders = buildOrderedRequestHeaders(r)
 	}
 
 	if r.Header.ContentLength() == 0 {
@@ -320,6 +318,54 @@ func (s *Server) processMITMRequest(r *fasthttp.Request, sess *azuretls.Session,
 		Msg("MITM HTTP response with injected payload")
 
 	return httpResp, nil, false, nil
+}
+
+// requestCookieValues returns each Cookie field from the request in wire
+// order. fasthttp only merges repeated Cookie fields lazily, so read them
+// from the raw header order instead of relying on Peek.
+func requestCookieValues(r *fasthttp.Request) []string {
+	values := make([]string, 0, 1)
+	r.Header.AllInOrder()(func(key, value []byte) bool {
+		if strings.EqualFold(string(key), "Cookie") && len(value) > 0 {
+			values = append(values, string(value))
+		}
+		return true
+	})
+	return values
+}
+
+// buildOrderedRequestHeaders copies the client's headers in wire order.
+// fasthttp exposes every Cookie field separately, while the upstream client
+// keeps repeated Cookie fields but rewrites them from the first value and its
+// jar; merge them with "; " here so all cookie values survive the hop.
+func buildOrderedRequestHeaders(r *fasthttp.Request) azuretls.OrderedHeaders {
+	headers := make(azuretls.OrderedHeaders, 0, r.Header.Len())
+	cookies := strings.Join(requestCookieValues(r), "; ")
+	cookieWritten := false
+	r.Header.AllInOrder()(func(key, value []byte) bool {
+		if strings.EqualFold(string(key), "Cookie") {
+			if !cookieWritten {
+				if cookies != "" {
+					headers = append(headers, []string{string(key), cookies})
+				}
+				cookieWritten = true
+			}
+			return true
+		}
+		headers = append(headers, []string{string(key), string(value)})
+		return true
+	})
+	return headers
+}
+
+// buildCookieHeaders forwards the browser's cookie field on WebSocket
+// upgrades, which bypass processMITMRequest.
+func buildCookieHeaders(r *fasthttp.Request) azuretls.OrderedHeaders {
+	cookies := strings.Join(requestCookieValues(r), "; ")
+	if cookies == "" {
+		return nil
+	}
+	return azuretls.OrderedHeaders{{"Cookie", cookies}}
 }
 
 // fromFhttpHeader converts an fhttp.Header to a standard http.Header.
@@ -421,7 +467,7 @@ func (s *Server) handleWebSocketUpgradeInMITM(r *fasthttp.Request, sess *azuretl
 	s.logger.Debug().Str("url", fullURL).Msg("Handling WebSocket upgrade in MITM")
 
 	// Use azuretls WebSocket functionality
-	ws, err := sess.NewWebsocket(fullURL, 1024, 1024)
+	ws, err := sess.NewWebsocket(fullURL, 1024, 1024, buildCookieHeaders(r))
 	if err != nil {
 		s.logger.Error().Err(err).Msg("Failed to create WebSocket connection")
 		// Return error response

@@ -2,12 +2,24 @@ package masktunnel
 
 import (
 	"fmt"
+	"net/url"
 	"sync"
 
 	"github.com/Noooste/azuretls-client"
+	http "github.com/Noooste/fhttp"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 )
+
+// discardCookieJar never stores or returns cookies. MaskTunnel forwards the
+// browser's original Cookie header and the origin's Set-Cookie headers
+// verbatim; a proxy-side jar would replay one client's response cookies on
+// later, otherwise independent requests.
+type discardCookieJar struct{}
+
+func (discardCookieJar) SetCookies(_ *url.URL, _ []*http.Cookie) {}
+
+func (discardCookieJar) Cookies(_ *url.URL) []*http.Cookie { return nil }
 
 // Manager manages all azuretls sessions
 type Manager struct {
@@ -83,6 +95,10 @@ func (m *Manager) createSession(userAgent, upstreamProxy string) (*azuretls.Sess
 
 	// Create azuretls session
 	session := azuretls.NewSession()
+
+	// Requests must not borrow cookies from an earlier client context and
+	// responses must not populate a shared jar.
+	session.CookieJar = discardCookieJar{}
 
 	// Configure browser type and TLS fingerprint
 	err = m.configureTLSFingerprint(session, browserFingerprint.Browser)
